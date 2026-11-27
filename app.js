@@ -1197,7 +1197,7 @@ const lsSet = (k, v) => { try { localStorage.setItem(k, String(v)); } catch {} }
 const fmtClock = (sec) => `${Math.floor(sec / 60)}:${pad(Math.floor(sec % 60))}`;
 const segBytes = (s) => (s.segments || []).reduce((n, g) => n + (g.size || 0), 0);
 
-async function mountNight(el, src) {
+async function mountNight(el, src, loading = null) {
   const live = src.live;
   let view = null;
   const meta = () => {
@@ -1210,7 +1210,7 @@ async function mountNight(el, src) {
       (view.segs.length ? ` · ${fmtMB(segBytes(s))}` : '');
   };
   let d;
-  try { d = await src.load(); } catch (e) { alert('Could not open this night: ' + e.message); return null; }
+  try { d = await (loading || src.load()); } catch (e) { alert('Could not open this night: ' + e.message); return null; }
   if (!el.isConnected) return null; // closed while loading
   view = new NightView(el, d.s, d.clips, d.segs, src);
   openViews.add(view);
@@ -1570,9 +1570,12 @@ function openNight(list, idx) {
     const menu = el.querySelector('.s-actions');
     wireMenu(menu);
     $('nightMenu').onclick = (e) => { e.stopPropagation(); toggleMenu(menu); };
+    // the night is read while the screen slides in
+    const loading = src.load();
+    loading.catch(() => {}); // (reported by mountNight)
     await opened;
     if (seq !== showSeq) return;
-    const view = await mountNight(el, src);
+    const view = await mountNight(el, src, loading);
     if (seq === showSeq) nightView = view;
     else if (view) { view.destroy(); openViews.delete(view); } // another night was picked meanwhile
     el.classList.remove('loading');
