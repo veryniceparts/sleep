@@ -1660,29 +1660,100 @@ function mergeRuns(wins) {
     .map((r) => ({ s: Math.round(r.s), e: Math.round(r.e), c: r.c, p: Math.round(r.p * 100) / 100, l: r.l }));
 }
 
+// The classifier runs in a Web Worker, so recognising a night doesn't block the screen (nor, while recording, the
+// audio callback). Same runtime, model and options as on the main thread, so the results are the same. This
+// function is the worker's code (started from a blob, so it needs no file of its own).
+function recogWorkerMain() {
+  let clf = null;
+  const msg = (e) => String((e && e.message) || e);
+  self.onmessage = async (e) => {
+    const m = e.data;
+    if (m.type === 'init') {
+      try {
+        let base = m.root + 'vendor', model = m.root + 'vendor/yamnet.tflite', mod;
+        try {
+          if (!m.native) throw new Error('web');
+          mod = await import(m.root + 'vendor/audio_bundle.mjs');
+        } catch {
+          base = m.cdn + 'wasm'; model = m.model;
+          mod = await import(m.cdn + 'audio_bundle.mjs');
+        }
+        const files = await mod.FilesetResolver.forAudioTasks(base);
+        clf = await mod.AudioClassifier.createFromOptions(files, { baseOptions: { modelAssetPath: model }, ...m.options });
+        self.postMessage({ type: 'ready' });
+      } catch (err) { self.postMessage({ type: 'error', message: msg(err) }); }
+      return;
+    }
+    try { self.postMessage({ id: m.id, res: clf.classify(m.data, m.rate) }); } catch (err) { self.postMessage({ id: m.id, error: msg(err) }); }
+  };
+}
+
+const CLF_OPTIONS = { maxResults: 8, scoreThreshold: 0.05 };
 const Analyzer = {
   clf: null, loading: null,
   load() {
     if (this.clf) return Promise.resolve(this.clf);
     if (!this.loading) {
-      this.loading = (async () => {
-        // the Android app has the runtime and model built in; the web version loads them from the internet
-        let base = 'vendor', model = 'vendor/yamnet.tflite', mod;
-        try {
-          if (!NATIVE) throw new Error('web');
-          mod = await import('./vendor/audio_bundle.mjs');
-        } catch {
-          base = MP_CDN + 'wasm'; model = YAMNET_URL;
-          mod = await import(MP_CDN + 'audio_bundle.mjs');
-        }
-        const files = await mod.FilesetResolver.forAudioTasks(base);
-        this.clf = await mod.AudioClassifier.createFromOptions(files, {
-          baseOptions: { modelAssetPath: model }, maxResults: 8, scoreThreshold: 0.05,
-        });
-        return this.clf;
-      })().catch((e) => { this.loading = null; throw e; });
+      this.loading = this.loadWorker().catch((e) => {
+        console.warn('recognition worker unavailable, using the main thread', e);
+        return this.loadHere();
+      }).then((clf) => (this.clf = clf)).catch((e) => { this.loading = null; throw e; });
     }
     return this.loading;
+  },
+
+  // { classify(data, rate) -> Promise of the results } backed by the worker
+  loadWorker() {
+    return new Promise((resolve, reject) => {
+      if (typeof Worker === 'undefined') throw new Error('no Worker');
+      const url = URL.createObjectURL(new Blob([`(${recogWorkerMain})()`], { type: 'text/javascript' }));
+      const w = new Worker(url);
+      URL.revokeObjectURL(url);
+      const pending = new Map();
+      let seq = 0, ready = false;
+      const clf = {
+        classify(data, rate) {
+          return new Promise((res, rej) => {
+            const id = ++seq, copy = data.slice(); // just this part (a view would send the whole file)
+            pending.set(id, { res, rej });
+            w.postMessage({ id, data: copy, rate }, [copy.buffer]);
+          });
+        },
+      };
+      // the worker failed or is gone (e.g. out of memory): fail what is waiting; the next job starts a new one
+      const fail = (err) => {
+        pending.forEach((p) => p.rej(err)); pending.clear();
+        if (Analyzer.clf === clf) { Analyzer.clf = null; Analyzer.loading = null; }
+        w.terminate();
+        if (!ready) reject(err);
+      };
+      w.onmessage = (e) => {
+        const m = e.data;
+        if (m.type === 'ready') { ready = true; resolve(clf); return; }
+        if (m.type === 'error') { fail(new Error(m.message)); return; }
+        const p = pending.get(m.id);
+        if (!p) return;
+        pending.delete(m.id);
+        if (m.error) { p.rej(new Error(m.error)); fail(new Error(m.error)); } else p.res(m.res); // (a failed runtime is not reused)
+      };
+      w.onerror = (e) => { e.preventDefault(); fail(new Error(e.message || 'recognition worker failed')); };
+      w.postMessage({ type: 'init', native: NATIVE, root: new URL('./', location.href).href, cdn: MP_CDN, model: YAMNET_URL, options: CLF_OPTIONS });
+    });
+  },
+
+  // the classifier on the main thread (where a worker can't run it)
+  async loadHere() {
+    // the Android app has the runtime and model built in; the web version loads them from the internet
+    let base = 'vendor', model = 'vendor/yamnet.tflite', mod;
+    try {
+      if (!NATIVE) throw new Error('web');
+      mod = await import('./vendor/audio_bundle.mjs');
+    } catch {
+      base = MP_CDN + 'wasm'; model = YAMNET_URL;
+      mod = await import(MP_CDN + 'audio_bundle.mjs');
+    }
+    const files = await mod.FilesetResolver.forAudioTasks(base);
+    return mod.AudioClassifier.createFromOptions(files, { baseOptions: { modelAssetPath: model }, ...CLF_OPTIONS });
   },
 
   // items: whole-night files (or clips) with { start, duration, blob | src }
@@ -1733,7 +1804,7 @@ const Analyzer = {
           if (cancelled()) return null;
           const part = data.subarray(off, Math.min(end, off + chunk));
           if (part.length < win / 2) { done += (part.length / rate) * 1000; break; }
-          const res = clf.classify(part, rate);
+          const res = await clf.classify(part, rate);
           // every result is one YAMNet window of W ms (also in a short last chunk, which has fewer of them)
           res.forEach((r, i) => {
             const pick = pickCategory(r.classifications[0] ? r.classifications[0].categories : []);
