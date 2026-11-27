@@ -578,8 +578,10 @@ const pad = (n) => String(n).padStart(2, '0');
 const fmtDur = (ms) => { const s = Math.floor(ms / 1000); return `${Math.floor(s / 3600)}:${pad(Math.floor(s / 60) % 60)}:${pad(s % 60)}`; };
 // 12-hour locales write 9:05 PM (a forced '2-digit' hour gives 09:05 PM); 24-hour ones keep 09:05
 const HOUR = /h1[12]/.test(new Intl.DateTimeFormat([], { hour: 'numeric' }).resolvedOptions().hourCycle || '') ? 'numeric' : '2-digit';
-const fmtTime = (t) => new Date(t).toLocaleTimeString([], { hour: HOUR, minute: '2-digit', second: '2-digit' });
-const fmtDate = (t) => new Date(t).toLocaleString([], { weekday: 'short', month: 'short', day: 'numeric', hour: HOUR, minute: '2-digit' });
+// date/time formatters are made once: toLocaleTimeString() etc. build a new formatter on every call (slow in lists)
+const dateFmt = (opts) => { const f = new Intl.DateTimeFormat([], opts); return (t) => f.format(t); };
+const fmtTime = dateFmt({ hour: HOUR, minute: '2-digit', second: '2-digit' });
+const fmtDate = dateFmt({ weekday: 'short', month: 'short', day: 'numeric', hour: HOUR, minute: '2-digit' });
 const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`; // plural(1, 'loud sound') = '1 loud sound'
 const rate = (n, ms) => (ms >= 600000 ? (n / (ms / 3600000)).toFixed(1) : '–');
 const fileStamp = (t) => { const d = new Date(t); return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}_${pad(d.getHours())}-${pad(d.getMinutes())}-${pad(d.getSeconds())}`; };
@@ -1365,7 +1367,10 @@ function weekStart(offset) {
   return d;
 }
 const addDays = (d, n) => { const x = new Date(d); x.setDate(x.getDate() + n); return x; };
-const hm = (t) => new Date(t).toLocaleTimeString([], { hour: HOUR, minute: '2-digit' });
+const hm = dateFmt({ hour: HOUR, minute: '2-digit' });
+const fmtMonthDay = dateFmt({ month: 'short', day: 'numeric' }), fmtTileDay = dateFmt({ weekday: 'short', day: 'numeric' });
+const fmtClockShort = dateFmt({ hour: 'numeric', minute: '2-digit' }); // "9:05 PM", not "09:05 PM"
+const fmtAxisSec = dateFmt({ hour: '2-digit', minute: '2-digit', second: '2-digit' }), fmtAxis = dateFmt({ hour: '2-digit', minute: '2-digit' });
 const durShort = (ms) => { const m = Math.round(ms / 60000); return m >= 60 ? `${Math.floor(m / 60)}h${pad(m % 60)}` : `${m}m`; };
 const nightEnd = (src) => (src.live ? Date.now() : src.s.end);
 // snoring recognised in a night, in ms (null = not analysed yet)
@@ -1412,7 +1417,7 @@ async function renderWeek(reload = true) {
     if (seq !== reloadSeq) return; // a newer reload is on its way and will draw
   }
   const ws = weekStart(weekOffset), we = addDays(ws, 7);
-  const fmtD = (d) => d.toLocaleDateString([], { month: 'short', day: 'numeric' });
+  const fmtD = fmtMonthDay;
   $('weekLabel').textContent = weekOffset === 0 ? `This week · ${fmtD(ws)} – ${fmtD(addDays(ws, 6))}`
     : weekOffset === -1 ? `Last week · ${fmtD(ws)} – ${fmtD(addDays(ws, 6))}` : `${fmtD(ws)} – ${fmtD(addDays(ws, 6))}`;
   $('weekNext').disabled = weekOffset >= 0;
@@ -1429,7 +1434,7 @@ async function renderWeek(reload = true) {
     const main = list.reduce((best, n) => (!best || nightEnd(n) - n.s.start > nightEnd(best) - best.s.start ? n : best), null);
     const el = document.createElement(main ? 'button' : 'div');
     el.className = 'tile' + (main ? ' has' : ' empty') + (day === today ? ' today' : '');
-    const label = new Date(day).toLocaleDateString([], { weekday: 'short', day: 'numeric' });
+    const label = fmtTileDay(day);
     let html = `<div class="t-day"><span>${label}</span>` +
       (list.some((n) => n.live) ? '<span class="badge">REC</span>' : list.length > 1 ? `<span class="more">+${list.length - 1}</span>` : '') + '</div>';
     if (main) {
@@ -2348,7 +2353,7 @@ class NightView {
       const sv = String(t === null ? 0 : Math.round(Math.min(1, Math.max(0, (t - t0) / (end - t0))) * 1000));
       if (u.seek.value !== sv) u.seek.value = sv;
     }
-    const clock = (x) => new Date(x).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }); // "9:05 PM", not "09:05 PM"
+    const clock = fmtClockShort;
     const tt = `${clock(t === null ? t0 : t)} / ${clock(end)}`;
     if (u.time.textContent !== tt) { u.time.textContent = tt; u.seek.title = `${clock(t0)} – ${clock(end)}`; }
     let title;
@@ -2639,7 +2644,7 @@ class NightView {
     for (let tt = Math.ceil((this.v0 - tz) / stepMs) * stepMs + tz; tt <= this.v1; tt += stepMs) {
       const x = this.xOf(tt);
       g.fillRect(x, ch, 1, 4);
-      const label = new Date(tt).toLocaleTimeString([], showSec ? { hour: '2-digit', minute: '2-digit', second: '2-digit' } : { hour: '2-digit', minute: '2-digit' });
+      const label = (showSec ? fmtAxisSec : fmtAxis)(tt);
       const tw = g.measureText(label).width;
       g.fillText(label, Math.max(0, Math.min(w - tw, x - tw / 2)), h - 3);
     }
