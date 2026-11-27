@@ -114,18 +114,67 @@ const DB = (() => {
     });
   }
   const reqP = (r) => new Promise((res, rej) => { r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); });
+  // A night's levels (one value per second, 0.1 dB steps) are stored compactly as dB x 10 in a Uint16Array
+  // (`lv10`): a plain array of 28 800 numbers is slow to write every 30 s and to read for every night.
+  // `levels` stays an (empty) array in the stored record for older app versions. Nights stored before keep
+  // their plain `levels` array and are read as they are; levels that aren't exact 0.1 dB steps are never packed.
+  function pack(lv) {
+    if (!Array.isArray(lv) || !lv.length) return null;
+    const out = new Uint16Array(lv.length);
+    for (let i = 0; i < lv.length; i++) {
+      const k = Math.round(lv[i] * 10);
+      if (!(k >= 0 && k <= 65535 && k / 10 === lv[i])) return null;
+      out[i] = k;
+    }
+    return out;
+  }
+  const toStored = (s) => {
+    const lv10 = pack(s.levels);
+    return lv10 ? { ...s, levels: [], lv10 } : s;
+  };
+  // read: `levels` is decoded the first time it is used (the week grid needs it for a few nights only)
+  function fromStored(s) {
+    if (!s || !(s.lv10 instanceof Uint16Array)) return s;
+    const lv10 = s.lv10;
+    delete s.lv10;
+    let lv = null;
+    Object.defineProperty(s, 'levels', {
+      configurable: true, enumerable: true,
+      get() { if (!lv) { lv = new Array(lv10.length); for (let i = 0; i < lv10.length; i++) lv[i] = lv10[i] / 10; } return lv; },
+      set(v) { lv = v; },
+    });
+    return s;
+  }
   return {
-    putSession: (s) => tx('sessions', 'readwrite', (st) => { st.put(s); }),
+    putSession: (s) => { const rec = toStored(s); return tx('sessions', 'readwrite', (st) => { st.put(rec); }); },
     putClip: (c) => tx('clips', 'readwrite', (st) => { st.put(c); }),
-    getSessions: () => tx('sessions', 'readonly', (st) => reqP(st.getAll())),
-    getSession: (id) => tx('sessions', 'readonly', (st) => reqP(st.get(id))),
+    getSessions: () => tx('sessions', 'readonly', (st) => reqP(st.getAll())).then((l) => l.map(fromStored)),
+    getSession: (id) => tx('sessions', 'readonly', (st) => reqP(st.get(id))).then(fromStored),
     // change a stored night in place (read + write in one transaction, so nothing written meanwhile is lost);
     // does nothing if the night no longer exists (deleted). Resolves to the updated night or null.
     updateSession: (id, change) => tx('sessions', 'readwrite', (st) => new Promise((res, rej) => {
       const r = st.get(id);
-      r.onsuccess = () => { const cur = r.result; if (!cur) { res(null); return; } change(cur); st.put(cur); res(cur); };
+      r.onsuccess = () => { const cur = r.result; if (!cur) { res(null); return; } change(cur); st.put(cur); res(fromStored(cur)); };
       r.onerror = () => rej(r.error);
     })),
+    // rewrites nights stored with a plain levels array in the compact form, one per transaction; resolves to
+    // how many were left to do (stops early when `stop()` says so)
+    async compact(ids, stop) {
+      let left = ids.length;
+      for (const id of ids) {
+        if (stop()) break;
+        await tx('sessions', 'readwrite', (st) => new Promise((res, rej) => {
+          const r = st.get(id);
+          r.onsuccess = () => { const cur = r.result; if (cur && !cur.lv10 && pack(cur.levels)) st.put(toStored(cur)); res(); };
+          r.onerror = () => rej(r.error);
+        }));
+        left--;
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      return left;
+    },
+    // a night read from storage that is still in the old form (plain levels array)
+    needsCompact(s) { const d = Object.getOwnPropertyDescriptor(s, 'levels'); return !!d && !d.get && Array.isArray(d.value) && d.value.length > 0; },
     getClips: (sessionId) => tx('clips', 'readonly', (st) => reqP(st.index('sessionId').getAll(sessionId))),
     deleteClip: (id) => tx('clips', 'readwrite', (st) => { st.delete(id); }),
     putSegment: (g) => tx('segments', 'readwrite', (st) => { st.put(g); }),
@@ -1287,8 +1336,16 @@ let nightView = null;
 let nightsDirty = true;
 function markNightsDirty() { nightsDirty = true; }
 
+let compacting = false;
 async function loadNights() {
-  const sources = (await DB.getSessions()).map(idbSource);
+  const stored = await DB.getSessions();
+  // nights saved by older versions are rewritten in the compact form in the background (not while recording)
+  const old = stored.filter((s) => DB.needsCompact(s)).map((s) => s.id);
+  if (old.length && !compacting) {
+    compacting = true;
+    setTimeout(() => DB.compact(old, () => Monitor.running).catch((e) => console.warn('compact', e)).finally(() => { compacting = false; }), 5000);
+  }
+  const sources = stored.map(idbSource);
   if (USE_NATIVE) {
     try {
       const { sessions } = await SR.listSessions();
