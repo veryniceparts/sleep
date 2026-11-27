@@ -2563,12 +2563,17 @@ class NightView {
   renderLayer(w, h) {
     const dpr = window.devicePixelRatio || 1;
     if (!this.layer) this.layer = document.createElement('canvas');
-    this.layer.width = Math.round(w * dpr); this.layer.height = Math.round(h * dpr);
-    const g = this.layer.getContext('2d');
+    const L = this.layer, g = L.getContext('2d');
+    // a new size reallocates the layer; otherwise it is just cleared (this runs on every pan / zoom frame)
+    if (L.width !== Math.round(w * dpr) || L.height !== Math.round(h * dpr)) { L.width = Math.round(w * dpr); L.height = Math.round(h * dpr); }
+    else { g.setTransform(1, 0, 0, 1, 0, 0); g.clearRect(0, 0, L.width, L.height); }
     g.setTransform(dpr, 0, 0, dpr, 0, 0);
     const s = this.s, ch = h - 18; // bottom strip for time labels
     const y = (db) => yOf(db, ch);
     const span = this.v1 - this.v0;
+    // same as this.tAt() / this.xOf(), without reading the canvas width (a layout query) for every column
+    const v0 = this.v0;
+    const tAt = (x) => v0 + (x / w) * span, xOf = (t) => ((t - v0) / span) * w;
 
     // dB grid
     g.font = '10px system-ui'; g.fillStyle = css('--muted');
@@ -2579,8 +2584,8 @@ class NightView {
     const lv = s.levels, n = lv.length;
     g.fillStyle = css('--accent');
     for (let px = 0; px < w; px++) {
-      const a = Math.floor((this.tAt(px) - s.start) / 1000);
-      const b = Math.max(a + 1, Math.ceil((this.tAt(px + 1) - s.start) / 1000));
+      const a = Math.floor((tAt(px) - s.start) / 1000);
+      const b = Math.max(a + 1, Math.ceil((tAt(px + 1) - s.start) / 1000));
       let m = -1;
       for (let i = Math.max(0, a); i < b && i < n; i++) if (lv[i] > m) m = lv[i];
       if (m <= 0) continue;
@@ -2590,7 +2595,7 @@ class NightView {
 
     // recognised sounds: colored band along the top; the selected category is also highlighted over the graph
     this.runs().forEach((r) => {
-      const x0 = this.xOf(r.s), x1 = this.xOf(r.e);
+      const x0 = xOf(r.s), x1 = xOf(r.e);
       if (x1 < 0 || x0 > w) return;
       const cw = Math.max(2, x1 - x0);
       if (this.cat && r.c !== this.cat) { g.globalAlpha = 0.25; }
@@ -2606,7 +2611,7 @@ class NightView {
 
     // loud sounds above the threshold: markers along the bottom, colored by what they are
     this.soundList().forEach((x) => {
-      const x0 = this.xOf(x.s), x1 = this.xOf(x.e);
+      const x0 = xOf(x.s), x1 = xOf(x.e);
       if (x1 < 0 || x0 > w) return;
       const cw = Math.max(3, x1 - x0);
       g.fillStyle = x.c ? CATS[x.c].color : '#e6ebf5';
@@ -2618,7 +2623,7 @@ class NightView {
     if (this.cat !== 'sessions') {
       g.fillStyle = CATS.snore.color; g.globalAlpha = 0.7;
       this.sessions.forEach((x) => {
-        const x0 = this.xOf(x.s), x1 = this.xOf(x.e);
+        const x0 = xOf(x.s), x1 = xOf(x.e);
         if (x1 < 0 || x0 > w) return;
         g.fillRect(x0, ch - 11, Math.max(3, x1 - x0), 3);
       });
@@ -2629,7 +2634,7 @@ class NightView {
     if (!this.segs.length) {
       g.fillStyle = css('--clip');
       this.clips.forEach((c) => {
-        const x0 = this.xOf(c.start), x1 = this.xOf(this.endOf(c));
+        const x0 = xOf(c.start), x1 = xOf(this.endOf(c));
         if (x1 < 0 || x0 > w) return;
         g.fillRect(x0, ch - 13, Math.max(3, x1 - x0), 3);
       });
@@ -2642,7 +2647,7 @@ class NightView {
     g.fillStyle = css('--muted'); g.font = '10px system-ui';
     const tz = new Date(this.v0).getTimezoneOffset() * 60000;
     for (let tt = Math.ceil((this.v0 - tz) / stepMs) * stepMs + tz; tt <= this.v1; tt += stepMs) {
-      const x = this.xOf(tt);
+      const x = xOf(tt);
       g.fillRect(x, ch, 1, 4);
       const label = (showSec ? fmtAxisSec : fmtAxis)(tt);
       const tw = g.measureText(label).width;
