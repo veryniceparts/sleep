@@ -72,6 +72,21 @@
           <button id="btnBattery" hidden>Allow background running</button>
         </div>
 
+        <h3>Room noise</h3>
+        <p class="field-help" id="noiseInfo">Not calibrated.</p>
+        <div class="actions">
+          <button id="btnNoiseCal">Calibrate room noise (15 s)</button>
+          <button id="btnNoiseClear" hidden>Clear</button>
+        </div>
+        <p class="field-help">With your fan/humidifier running and the room otherwise quiet: the app learns that steady
+          background and measures sounds above it (graph, threshold, clips).</p>
+        <label class="field check"><input type="checkbox" id="setIgnoreOutside">
+          <span>Hide outside noise (cars, traffic, sirens) from loud sounds</span></label>
+        <label class="field check"><input type="checkbox" id="setIgnoreFan">
+          <span>Hide fan / air-conditioning / hum sounds</span></label>
+        <label class="field check"><input type="checkbox" id="setDenoisePlay">
+          <span>Reduce background noise when listening</span></label>
+
         <h3>Recording</h3>
         <label class="field row-field"><span>Threshold (dB)</span>
           <input type="number" id="setThreshold" min="20" max="100" step="1" inputmode="numeric"></label>
@@ -164,6 +179,7 @@
         <div class="p-info">
           <div class="p-title">Tap the graph to play</div>
         </div>
+        <button class="p-nr" title="Background noise reduction">NR</button>
         <button class="p-boost" title="Amplify playback">×1</button>
         <div class="p-bar"><input type="range" class="p-seek" min="0" max="1000" value="0" aria-label="Position in the night">
           <span class="p-time muted">0:00</span></div>

@@ -267,3 +267,10 @@ canvas { display: block; }
   #liveChart { height: clamp(32px, 22vh, 110px); }
   .nights { min-height: 0; }
 }
+
+/* categories hidden from loud sounds (outside noise, fan): dashed, dimmed chip */
+.chip.hidden-cat { border-style: dashed; opacity: .65; }
+.chip.hidden-cat.on { opacity: 1; }
+
+.p-nr { padding: 8px 8px; min-width: 40px; font-size: .78rem; font-weight: 700; }
+.p-nr.on { border-color: var(--ok); color: var(--ok); }

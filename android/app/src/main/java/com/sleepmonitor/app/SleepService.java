@@ -82,6 +82,8 @@ public class SleepService extends Service {
 
     // ---- settings (may change while running)
     volatile double threshold = 60, preRoll = 3, postRoll = 4, maxClip = 60;
+    /** calibrated room noise (24 band powers, see RoomNoise) or null: levels are measured above it */
+    volatile double[] noiseProfile = null;
     volatile boolean recordAll = true;
     private JSONObject settingsJson = new JSONObject();    // guarded by svcLock
 
@@ -131,6 +133,13 @@ public class SleepService extends Service {
             postRoll = o.optDouble("postRoll", postRoll);
             maxClip = o.optDouble("maxClip", maxClip);
             recordAll = o.optBoolean("recordAll", recordAll);
+            JSONObject np = o.optJSONObject("noiseProfile");
+            org.json.JSONArray nb = np == null ? null : np.optJSONArray("bands");
+            if (nb != null && nb.length() == RoomNoise.BANDS) {
+                double[] prof = new double[RoomNoise.BANDS];
+                for (int i = 0; i < prof.length; i++) prof[i] = nb.optDouble(i, 0);
+                noiseProfile = prof;
+            } else noiseProfile = null;
             synchronized (svcLock) {
                 // the night keeps the threshold it was started with for its graph, but follows later changes
                 settingsJson = o;
@@ -514,10 +523,15 @@ public class SleepService extends Service {
 
         private void pause(long ms) { try { Thread.sleep(ms); } catch (InterruptedException ignored) { } }
 
+        private final RoomNoise roomNoise = new RoomNoise(); // used only by this night's audio thread
+
         private void process(short[] buf, int n, long now) {
             double sum = 0;
             for (int i = 0; i < n; i++) { double v = buf[i] / 32768.0; sum += v * v; }
-            double lv = Math.max(0, 20 * Math.log10(Math.sqrt(sum / n) + 1e-10) + 100);
+            double[] prof = noiseProfile;
+            double lv = prof != null && n >= 256
+                    ? RoomNoise.levelAbove(roomNoise.bandPowers(buf, n, RATE), prof)
+                    : Math.max(0, 20 * Math.log10(Math.sqrt(sum / n) + 1e-10) + 100);
             level = lv;
             SoundRecognizer r = recog;
             double t;

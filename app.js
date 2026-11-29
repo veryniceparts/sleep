@@ -14,6 +14,10 @@ const DEFAULTS = {
   postRoll: 4,       // s of quiet before a clip ends
   maxClip: 60,       // s max clip length
   maxGap: 600,       // s: snores at most this far apart belong to the same snoring session
+  noiseProfile: null,   // calibrated room noise { bands: [24 band powers], at } (see bandPowers)
+  ignoreOutside: true,  // hide outside noise (traffic, sirens) from loud sounds
+  ignoreFan: true,      // hide fan / air-conditioning / hum sounds
+  denoisePlay: true,    // reduce background noise when listening
   recordAll: true,   // record the whole night (compressed)
 };
 const CLIP_RATE = 16000;     // saved audio sample rate (Hz)
@@ -51,6 +55,7 @@ function loadSettings() {
 }
 function saveSettings() {
   try { localStorage.setItem('sleepmon.settings', JSON.stringify(settings)); } catch {}
+  if (typeof updateNoiseInfo === 'function') updateNoiseInfo(); // (e.g. Reset to defaults clears the calibration)
   if (typeof openViews !== 'undefined') openViews.forEach((v) => { v.recalc(); v.rowMark = null; if (v.onDataChanged) v.onDataChanged(); v.requestDraw(); });
   if (USE_NATIVE && NativeMonitor.running) SR.update({ settings: { ...settings } }).catch(() => {});
 }
@@ -181,6 +186,167 @@ function encodeWav(chunks, rate) {
 // RMS -> relative dB: 0 = silence, ~100 = full scale
 const toDb = (rms) => Math.max(0, 20 * Math.log10(rms + 1e-10) + 100);
 
+// ---------------------------------------------------------------- room noise (fan, humidifier)
+// A steady background is described by its power in 24 pitch bands (60 Hz – 8 kHz). Once calibrated,
+// the level of every moment is measured ABOVE that background (spectral subtraction), so a fan doesn't
+// fill the graph or trigger loud sounds. The same computation runs in SleepService.java (keep in sync).
+const NOISE_BANDS = (() => { const e = []; for (let i = 0; i <= 24; i++) e.push(60 * Math.pow(8000 / 60, i / 24)); return e; })();
+const NOISE_OVERSUB = 3; // subtract more than the measured background, so its moment-to-moment fluctuations don't count
+
+// in-place radix-2 FFT of (re, im); length must be a power of two
+function fftInPlace(re, im) {
+  const n = re.length;
+  for (let i = 1, j = 0; i < n; i++) {
+    let bit = n >> 1;
+    for (; j & bit; bit >>= 1) j ^= bit;
+    j ^= bit;
+    if (i < j) { let t = re[i]; re[i] = re[j]; re[j] = t; t = im[i]; im[i] = im[j]; im[j] = t; }
+  }
+  for (let len = 2; len <= n; len <<= 1) {
+    const ang = -2 * Math.PI / len, wr = Math.cos(ang), wi = Math.sin(ang);
+    for (let i = 0; i < n; i += len) {
+      let cr = 1, ci = 0;
+      for (let k = 0; k < len / 2; k++) {
+        const a = i + k, b = a + len / 2;
+        const xr = re[b] * cr - im[b] * ci, xi = re[b] * ci + im[b] * cr;
+        re[b] = re[a] - xr; im[b] = im[a] - xi; re[a] += xr; im[a] += xi;
+        const t = cr * wr - ci * wi; ci = cr * wi + ci * wr; cr = t;
+      }
+    }
+  }
+}
+
+// power in each band (signal units², comparable across sample rates and frame sizes)
+const _fftCache = {};
+function bandPowers(samples, rate) {
+  let n = 1; while (n * 2 <= samples.length && n < 8192) n *= 2;
+  const c = _fftCache[n] || (_fftCache[n] = { re: new Float64Array(n), im: new Float64Array(n),
+    win: Float64Array.from({ length: n }, (_, i) => 0.5 - 0.5 * Math.cos((2 * Math.PI * i) / (n - 1))) });
+  const { re, im, win } = c;
+  let w2 = 0;
+  for (let i = 0; i < n; i++) { re[i] = samples[i] * win[i]; im[i] = 0; w2 += win[i] * win[i]; }
+  fftInPlace(re, im);
+  const out = new Float64Array(24), df = rate / n;
+  for (let b = 0; b < 24; b++) {
+    const k0 = Math.max(1, Math.ceil(NOISE_BANDS[b] / df)), k1 = Math.min(n / 2 - 1, Math.floor(NOISE_BANDS[b + 1] / df));
+    let p = 0;
+    for (let k = k0; k <= k1; k++) p += re[k] * re[k] + im[k] * im[k];
+    // density per bin -> times the band's width in bins; one-sided spectrum (x2), normalized by window energy
+    out[b] = k1 >= k0 ? (2 * p) / (w2 * n) : 0;
+  }
+  return out;
+}
+
+// Room-noise profile from many band-power frames: the average per band, leaving out frames with a loud
+// event in them (a cough or a car during calibration), i.e. frames over twice the median total power.
+function noiseProfileFrom(frames) {
+  const tot = frames.map((f) => f.reduce((a, b) => a + b, 0));
+  const med = [...tot].sort((a, b) => a - b)[Math.floor(tot.length / 2)];
+  const keep = frames.filter((f, i) => tot[i] <= 2 * med);
+  const bands = [];
+  for (let b = 0; b < 24; b++) bands.push(keep.reduce((a, f) => a + f[b], 0) / keep.length);
+  return bands;
+}
+
+// level (dB, like toDb) of what is above the room noise
+function levelAboveNoise(bp, profile) {
+  let p = 0;
+  for (let b = 0; b < 24; b++) { const d = bp[b] - NOISE_OVERSUB * profile[b]; if (d > 0) p += d; }
+  return toDb(Math.sqrt(p));
+}
+// Noise reduction while listening: an AudioWorklet doing spectral subtraction with overlap-add
+// (1024-sample frames, 50 % overlap, sqrt-Hann windows). The background per frequency comes from the
+// calibrated room-noise profile when there is one, otherwise it is learned from the audio (it follows the
+// quietest level of each frequency). Gains are floored and smoothed over time against "warbling".
+const DENOISE_WORKLET = `
+class Denoise extends AudioWorkletProcessor {
+  constructor(opts) {
+    super();
+    const o = (opts && opts.processorOptions) || {};
+    const N = this.N = 1024, H = this.H = 512;
+    this.win = new Float32Array(N);
+    for (let i = 0; i < N; i++) this.win[i] = Math.sqrt(0.5 - 0.5 * Math.cos(2 * Math.PI * i / N));
+    this.frame = new Float32Array(N); this.fill = N - H;
+    this.ola = new Float32Array(N);
+    this.out = new Float32Array(8 * N); this.wr = H; this.rd = 0; // H samples of latency
+    this.re = new Float32Array(N); this.im = new Float32Array(N);
+    this.noise = new Float32Array(N / 2 + 1); this.prof = null; this.gain = new Float32Array(N / 2 + 1).fill(1);
+    this.started = false; this.on = o.on !== false;
+    if (o.profile && o.edges) { // band power -> expected |X_k|^2 per bin for this frame size (window energy N/2)
+      const df = sampleRate / N; this.prof = new Float32Array(N / 2 + 1);
+      for (let b = 0; b < o.profile.length; b++) {
+        const k0 = Math.max(1, Math.ceil(o.edges[b] / df)), k1 = Math.min(N / 2 - 1, Math.floor(o.edges[b + 1] / df));
+        const bins = Math.max(1, k1 - k0 + 1);
+        for (let k = k0; k <= k1; k++) this.prof[k] = o.profile[b] * (N / 2) * N / (2 * bins);
+      }
+    }
+    this.port.onmessage = (e) => { if ('on' in e.data) this.on = !!e.data.on; };
+  }
+  fft(re, im, inv) {
+    const n = re.length;
+    for (let i = 1, j = 0; i < n; i++) { let bit = n >> 1; for (; j & bit; bit >>= 1) j ^= bit; j ^= bit;
+      if (i < j) { let t = re[i]; re[i] = re[j]; re[j] = t; t = im[i]; im[i] = im[j]; im[j] = t; } }
+    for (let len = 2; len <= n; len <<= 1) {
+      const ang = (inv ? 2 : -2) * Math.PI / len, wr = Math.cos(ang), wi = Math.sin(ang);
+      for (let i = 0; i < n; i += len) { let cr = 1, ci = 0;
+        for (let k = 0; k < len / 2; k++) { const a = i + k, b = a + len / 2;
+          const xr = re[b] * cr - im[b] * ci, xi = re[b] * ci + im[b] * cr;
+          re[b] = re[a] - xr; im[b] = im[a] - xi; re[a] += xr; im[a] += xi;
+          const t = cr * wr - ci * wi; ci = cr * wi + ci * wr; cr = t; } } }
+  }
+  processFrame() {
+    const { N, H, win, re, im, noise, gain, prof } = this;
+    for (let i = 0; i < N; i++) { re[i] = this.frame[i] * win[i]; im[i] = 0; }
+    this.fft(re, im, false);
+    for (let k = 0; k <= N / 2; k++) {
+      const p = re[k] * re[k] + im[k] * im[k] + 1e-20;
+      // background: calibrated profile, else learned: a running average of frames that look like background
+      // (below 3x the estimate); during louder sounds the estimate only creeps up slowly
+      if (!this.started) noise[k] = prof && prof[k] ? prof[k] : p;
+      else if (!(prof && prof[k])) noise[k] = p < 3 * noise[k] ? 0.95 * noise[k] + 0.05 * p : noise[k] * 1.002;
+      const nk = prof && prof[k] ? prof[k] : noise[k];
+      let g = this.on ? 1 - 3.5 * nk / p : 1;
+      if (g < 0.06) g = 0.06;
+      gain[k] = g > gain[k] ? 0.4 * gain[k] + 0.6 * g : 0.75 * gain[k] + 0.25 * g; // fast attack, slower release
+      re[k] *= gain[k]; im[k] *= gain[k];
+      if (k > 0 && k < N / 2) { re[N - k] = re[k]; im[N - k] = -im[k]; }
+    }
+    this.started = true;
+    this.fft(re, im, true);
+    for (let i = 0; i < N; i++) this.ola[i] += (re[i] / N) * win[i];
+    for (let i = 0; i < H; i++) { this.out[this.wr] = this.ola[i]; this.wr = (this.wr + 1) % this.out.length; }
+    this.ola.copyWithin(0, H); this.ola.fill(0, N - H);
+    this.frame.copyWithin(0, H); this.fill = N - H;
+  }
+  process(inputs, outputs) {
+    const inp = inputs[0] && inputs[0][0], outCh = outputs[0];
+    const n = outCh[0].length;
+    for (let i = 0; i < n; i++) {
+      this.frame[this.fill++] = inp ? inp[i] : 0;
+      if (this.fill === this.N) this.processFrame();
+      const v = this.out[this.rd]; this.out[this.rd] = 0; this.rd = (this.rd + 1) % this.out.length;
+      for (let c = 0; c < outCh.length; c++) outCh[c][i] = v;
+    }
+    return true;
+  }
+}
+registerProcessor('denoise', Denoise);
+`;
+const _denoiseLoaded = new WeakMap(); // AudioContext -> Promise<boolean>
+function loadDenoise(ac) {
+  if (!_denoiseLoaded.has(ac)) {
+    _denoiseLoaded.set(ac, (async () => {
+      if (!ac.audioWorklet) return false;
+      const url = URL.createObjectURL(new Blob([DENOISE_WORKLET], { type: 'application/javascript' }));
+      try { await ac.audioWorklet.addModule(url); return true; } catch (e) { console.warn('noise reduction unavailable', e); return false; }
+      finally { URL.revokeObjectURL(url); }
+    })());
+  }
+  return _denoiseLoaded.get(ac);
+}
+
+const noiseProfile = () => (settings.noiseProfile && settings.noiseProfile.bands && settings.noiseProfile.bands.length === 24 ? settings.noiseProfile.bands : null);
+
 // ---------------------------------------------------------------- monitor
 const WebMonitor = {
   running: false,
@@ -276,7 +442,7 @@ const WebMonitor = {
     const now = Date.now();
     this.session = {
       id: 's' + now, start: now, end: now,
-      settings: { ...settings },
+      settings: { ...settings }, // (includes noiseProfile: levels are measured above it when set)
       levels: [],      // one value per second: max dB in that second (0 = no data)
       events: [],      // (kept for older app versions)
       clips: [],       // { id, start, duration, peak, tag } (audio is in the clips store)
@@ -397,7 +563,8 @@ const WebMonitor = {
     const now = Date.now();
     let sum = 0;
     for (let i = 0; i < input.length; i++) sum += input[i] * input[i];
-    const level = toDb(Math.sqrt(sum / input.length));
+    const prof = noiseProfile();
+    const level = prof ? levelAboveNoise(bandPowers(input, rate), prof) : toDb(Math.sqrt(sum / input.length));
     this.level = level;
 
     // per-second maximum for the night graph, counted by audio received (a late callback still belongs to
@@ -683,7 +850,8 @@ const Meter = {
       an.getFloatTimeDomainData(this.buf);
       let sum = 0;
       for (let i = 0; i < this.buf.length; i++) sum += this.buf[i] * this.buf[i];
-      return toDb(Math.sqrt(sum / this.buf.length));
+      const prof = noiseProfile();
+      return prof ? levelAboveNoise(bandPowers(this.buf, m.ctx.sampleRate), prof) : toDb(Math.sqrt(sum / this.buf.length));
     }
     return Number.isFinite(m.level) ? m.level : null;
   },
@@ -745,6 +913,7 @@ function updateStatus() {
   const s = Monitor.running ? Monitor.session : null;
   if (calib && Meter.raw !== null) calib.push(Meter.raw);
   let state, info;
+  if (noiseCal) { setText('stState', 'Listening to the room…'); setText('stInfo', `Keep quiet · fan on · ${noiseCal.left} s`); return; }
   if (Monitor.saving) { setText('stState', 'Saving the night…'); setText('stInfo', 'Writing the last recording, a few seconds'); return; }
   if (calib) { state = 'Stay quiet…'; info = 'Measuring the room for 10 s'; }
   else if (s) {
@@ -1061,8 +1230,55 @@ const FIELDS = {
   setThreshold: 'threshold', setPreRoll: 'preRoll', setPostRoll: 'postRoll', setMaxClip: 'maxClip',
   setMaxGap: 'maxGap',
 };
+const CHECKS = { setIgnoreOutside: 'ignoreOutside', setIgnoreFan: 'ignoreFan', setDenoisePlay: 'denoisePlay' };
+for (const [id, key] of Object.entries(CHECKS)) $(id).addEventListener('change', (e) => { settings[key] = e.target.checked; saveSettings(); });
+
+function updateNoiseInfo() {
+  const prof = noiseProfile();
+  $('btnNoiseClear').hidden = !prof;
+  $('noiseInfo').textContent = prof
+    ? `Calibrated ${new Date(settings.noiseProfile.at).toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })}` +
+      ` · background ${Math.round(toDb(Math.sqrt(prof.reduce((a, b) => a + b, 0))))} dB. Levels are measured above it.`
+    : 'Not calibrated: levels include the room\'s steady background.';
+}
+
+// Calibrate room noise: 15 s of the room with the fan/humidifier on; per band, the median is kept
+// (robust to a cough or a passing car during the measurement)
+let noiseCal = null;
+async function calibrateNoise() {
+  if (noiseCal) return;
+  if (Monitor.running && !Monitor.analyser) { alert('Stop monitoring first, then calibrate.'); return; }
+  if (!Monitor.running && !Preview.on) {
+    try { await Preview.start(); } catch (e) { alert('Microphone error: ' + e.message); return; }
+  }
+  const src = Monitor.running ? Monitor : Preview;
+  if (!src.analyser) { alert('The microphone is not available.'); return; }
+  if (src.ctx.state !== 'running') await src.ctx.resume().catch(() => {});
+  const SECS = 15, frames = [], buf = new Float32Array(src.analyser.fftSize), t0 = Date.now();
+  noiseCal = { left: SECS };
+  closeSheets();
+  await new Promise((done) => {
+    const tick = setInterval(() => {
+      src.analyser.getFloatTimeDomainData(buf);
+      frames.push(bandPowers(buf, src.ctx.sampleRate));
+      noiseCal.left = Math.max(0, Math.ceil(SECS - (Date.now() - t0) / 1000));
+      if (Date.now() - t0 >= SECS * 1000) { clearInterval(tick); done(); }
+    }, 100);
+  });
+  noiseCal = null;
+  if (frames.length < 50) { lastSaved = 'Calibration failed: no sound from the microphone'; return; }
+  const bands = noiseProfileFrom(frames);
+  settings.noiseProfile = { bands, at: Date.now() };
+  saveSettings(); updateNoiseInfo();
+  lastSaved = `Room noise calibrated: background ${Math.round(toDb(Math.sqrt(bands.reduce((a, b) => a + b, 0))))} dB is now subtracted`;
+}
+$('btnNoiseCal').onclick = calibrateNoise;
+$('btnNoiseClear').onclick = () => { settings.noiseProfile = null; saveSettings(); updateNoiseInfo(); };
+
 function fillSettings() {
   for (const [id, key] of Object.entries(FIELDS)) $(id).value = settings[key];
+  for (const [id, key] of Object.entries(CHECKS)) $(id).checked = !!settings[key];
+  updateNoiseInfo();
   $('recordAll').checked = settings.recordAll;
   $('recordAll').disabled = !FULL_OK;
   updateRecordAllInfo();
@@ -1154,7 +1370,8 @@ async function mountNight(el, src) {
     const dur = (live ? Date.now() : s.end) - s.start;
     const snore = snoreMs(s);
     const ns = view.sessions.length;
-    return `${fmtDur(dur)} · ${plural(view.sounds.length, 'loud sound')}` +
+    const shown = view.sounds.filter((x) => !x.ign).length, hidden = view.sounds.length - shown;
+    return `${fmtDur(dur)} · ${plural(shown, 'loud sound')}` + (hidden ? ` (+${hidden} hidden)` : '') +
       (snore === null ? '' : snore ? ` · snoring ${fmtSnore(snore)}${ns ? ` in ${plural(ns, 'session')}` : ''}` : ' · no snoring') +
       (view.segs.length ? ` · ${fmtMB(segBytes(s))}` : '');
   };
@@ -1217,7 +1434,8 @@ async function mountNight(el, src) {
       `Snoring sessions <span>${view.sessions.length}</span></button>` : '';
     chipBox.innerHTML = ses + CAT_ORDER.filter((c) => secs[c]).map((c) => {
       const m = Math.round(secs[c] / 60), n = count[c];
-      return `<button class="chip${view.cat === c ? ' on' : ''}" data-c="${c}" style="--c:${CATS[c].color}">${CATS[c].name} ` +
+      return `<button class="chip${view.cat === c ? ' on' : ''}${isIgnored(c) ? ' hidden-cat' : ''}" data-c="${c}" style="--c:${CATS[c].color}"` +
+        `${isIgnored(c) ? ' title="Hidden from loud sounds (Settings › Room noise). Tap to show them."' : ''}>${CATS[c].name} ` +
         `<span>${m ? m + 'm' : Math.round(secs[c]) + 's'}${n ? ' · ' + n : ''}</span></button>`;
     }).join('');
   };
@@ -1556,12 +1774,36 @@ const CATS = {
     'Hubbub, speech noise, speech babble'] },
   move: { name: 'Movement', color: '#9aa6bd', labels: ['Rustle', 'Rustling leaves', 'Shuffle', 'Walk, footsteps', 'Door', 'Sliding door', 'Knock',
     'Slam', 'Tap', 'Thump, thud', 'Bang', 'Creak', 'Squeak', 'Zipper (clothing)', 'Scratch', 'Rub', 'Clatter', 'Writing'] },
+  // background sounds that aren't about sleep; hidden from loud sounds by default (Settings > Room noise)
+  outside: { name: 'Outside noise', color: '#6d8fb3', ignorable: 'ignoreOutside', labels: ['Vehicle', 'Motor vehicle (road)', 'Car',
+    'Vehicle horn, car horn, honking', 'Car alarm', 'Skidding', 'Tire squeal', 'Car passing by', 'Race car, auto racing', 'Truck',
+    'Air horn, truck horn', 'Reversing beeps', 'Ice cream truck, ice cream van', 'Bus', 'Emergency vehicle', 'Police car (siren)',
+    'Ambulance (siren)', 'Fire engine, fire truck (siren)', 'Motorcycle', 'Traffic noise, roadway noise', 'Train', 'Train whistle',
+    'Train horn', 'Railroad car, train wagon', 'Train wheels squealing', 'Aircraft', 'Aircraft engine', 'Jet engine', 'Helicopter',
+    'Fixed-wing aircraft, airplane', 'Engine', 'Light engine (high frequency)', 'Medium engine (mid frequency)',
+    'Heavy engine (low frequency)', 'Engine knocking', 'Engine starting', 'Idling', 'Accelerating, revving, vroom', 'Siren',
+    'Civil defense siren', 'Foghorn', 'Thunderstorm', 'Thunder', 'Rain', 'Raindrop', 'Rain on surface', 'Wind'] },
+  fan: { name: 'Fan / hum', color: '#7a8296', ignorable: 'ignoreFan', labels: ['Mechanical fan', 'Air conditioning', 'Hum', 'Mains hum',
+    'White noise', 'Pink noise', 'Static', 'Noise', 'Environmental noise', 'Mechanisms', 'Buzz', 'Hair dryer', 'Vacuum cleaner',
+    'Wind noise (microphone)'] },
   other: { name: 'Other', color: '#5f6f8f', labels: [] },
 };
 const LABEL_CAT = new Map(Object.entries(CATS).flatMap(([k, c]) => c.labels.map((l) => [l, k])));
-const CAT_ORDER = ['snore', 'gasp', 'cough', 'talk', 'breath', 'move', 'other'];
+const CAT_ORDER = ['snore', 'gasp', 'cough', 'talk', 'breath', 'move', 'outside', 'fan', 'other'];
 // sleep-relevant sounds win when the model hears several things in the same second
-const CAT_WEIGHT = { snore: 1.4, gasp: 1.5, cough: 1.3, talk: 1.1, breath: 1, move: 1, other: 1 };
+const CAT_WEIGHT = { snore: 1.4, gasp: 1.5, cough: 1.3, talk: 1.1, breath: 1, move: 1, outside: 0.8, fan: 0.8, other: 1 };
+// hidden from loud sounds (and their counts) because of a Settings choice?
+const isIgnored = (c) => !!(c && CATS[c] && CATS[c].ignorable && settings[CATS[c].ignorable]);
+// Nights analysed before these categories existed stored traffic/fan sounds as 'other' with the label
+// name: put them in their category now (no re-analysis needed).
+const _normRuns = new WeakMap();
+function normalizeRuns(runs) {
+  if (!runs) return [];
+  if (_normRuns.has(runs)) return _normRuns.get(runs);
+  const out = runs.map((r) => { const k = r.c === 'other' && LABEL_CAT.get(r.l); return k ? { ...r, c: k } : r; });
+  _normRuns.set(runs, out);
+  return out;
+}
 
 function pickCategory(categories) {
   const top = categories[0];
@@ -1912,6 +2154,10 @@ class NightView {
       this.audioGraph();
     };
     this.ui.boost.classList.toggle('on', this.boost > 1);
+    // noise reduction toggle (same setting as Settings › Room noise)
+    this.ui.nr = root.querySelector('.p-nr');
+    if (this.ui.nr) this.ui.nr.onclick = () => { settings.denoisePlay = !settings.denoisePlay; saveSettings(); this.audioGraph(); this.updateNR(); };
+    this.updateNR();
 
     q('.z-in').onclick = () => { this.userView(); this.zoomAt(this.center(), 0.5); };
     q('.z-out').onclick = () => { this.userView(); this.zoomAt(this.center(), 2); };
@@ -1982,7 +2228,8 @@ class NightView {
 
   // ---- threshold, sounds and categories
   recalc() {
-    this.sounds = computeSounds(this.s, this.thr, this.s.analysis && this.s.analysis.runs);
+    this.sounds = computeSounds(this.s, this.thr, this.runs());
+    this.sounds.forEach((x) => { x.ign = isIgnored(x.c); });
     this.sessions = computeSessions(this.sounds, settings.maxGap);
     this.version = (this.version || 0) + 1;
   }
@@ -2005,9 +2252,10 @@ class NightView {
   // what the list, the markers and prev/next work on: all loud sounds, one category, or snoring sessions
   soundList() {
     if (this.cat === 'sessions') return this.sessions;
-    return this.cat ? this.sounds.filter((x) => x.c === this.cat) : this.sounds;
+    // one category (also a hidden one, when its chip is picked), or all loud sounds except hidden ones
+    return this.cat ? this.sounds.filter((x) => x.c === this.cat) : this.sounds.filter((x) => !x.ign);
   }
-  runs() { return (this.s.analysis && this.s.analysis.runs) || []; }
+  runs() { return normalizeRuns(this.s.analysis && this.s.analysis.runs); }
   // run (recognised sound) at time t: binary search, runs are sorted and don't overlap
   catAt(t) {
     const rs = this.runs();
@@ -2026,7 +2274,7 @@ class NightView {
       if (!AC) return;
       try {
         this.ac = new AC();
-        const src = this.ac.createMediaElementSource(this.audio);
+        const src = this.srcNode = this.ac.createMediaElementSource(this.audio);
         this.gain = this.ac.createGain();
         const lim = this.lim = this.ac.createDynamicsCompressor();
         lim.threshold.value = -6; lim.knee.value = 0; lim.ratio.value = 20; lim.attack.value = 0.003; lim.release.value = 0.2;
@@ -2035,6 +2283,7 @@ class NightView {
       } catch (e) { console.warn('boost unavailable', e); this.ac = null; return; }
     }
     if (this.ac.state === 'suspended') this.ac.resume().catch(() => {});
+    this.wireDenoise();
     this.gain.gain.value = this.boost;
     // the limiter is only needed when amplifying; at ×1 it would just colour the sound
     const on = this.boost > 1;
@@ -2043,6 +2292,38 @@ class NightView {
       try { this.gain.disconnect(); } catch {}
       this.gain.connect(on ? this.lim : this.ac.destination);
     }
+  }
+
+  // noise reduction (Settings › Room noise, or the NR button): src -> denoise -> gain
+  wireDenoise() {
+    if (!this.ac || !this.srcNode) return;
+    const want = !!settings.denoisePlay;
+    if (want && !this.dnNode && this.dnState !== 'loading' && this.dnState !== 'na') {
+      this.dnState = 'loading';
+      loadDenoise(this.ac).then((ok) => {
+        if (!ok || !this.ac || this.ac.state === 'closed') { this.dnState = 'na'; this.updateNR(); return; }
+        const prof = (this.s.settings && this.s.settings.noiseProfile && this.s.settings.noiseProfile.bands) || noiseProfile();
+        try {
+          this.dnNode = new AudioWorkletNode(this.ac, 'denoise', { processorOptions: { profile: prof || null, edges: NOISE_BANDS } });
+          this.dnState = 'ready';
+        } catch (e) { console.warn(e); this.dnState = 'na'; }
+        this.wireDenoise();
+      });
+    }
+    const use = want && this.dnState === 'ready';
+    if (use === this.dnOn) return;
+    this.dnOn = use;
+    try { this.srcNode.disconnect(); } catch {}
+    if (this.dnNode) { try { this.dnNode.disconnect(); } catch {} }
+    if (use) { this.srcNode.connect(this.dnNode); this.dnNode.connect(this.gain); } else this.srcNode.connect(this.gain);
+    this.updateNR();
+  }
+  updateNR() {
+    const b = this.ui && this.ui.nr;
+    if (!b) return;
+    b.hidden = this.dnState === 'na';
+    b.classList.toggle('on', !!settings.denoisePlay);
+    b.title = settings.denoisePlay ? 'Background noise reduction: on' : 'Background noise reduction: off';
   }
 
   async reload() {

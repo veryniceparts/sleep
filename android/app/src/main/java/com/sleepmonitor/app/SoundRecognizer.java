@@ -36,7 +36,7 @@ final class SoundRecognizer {
     private static final float SCORE_THRESHOLD = 0.05f;
 
     // our categories (CATS / CAT_ORDER / CAT_WEIGHT in app.js; 'other' has no pattern)
-    static final String[] CAT_ORDER = { "snore", "gasp", "cough", "talk", "breath", "move", "other" };
+    static final String[] CAT_ORDER = { "snore", "gasp", "cough", "talk", "breath", "move", "outside", "fan", "other" };
     // exact YAMNet label names per category, in CAT_ORDER (same lists as CATS[k].labels in app.js)
     private static java.util.Set<String> set(String... names) { return new java.util.HashSet<>(java.util.Arrays.asList(names)); }
     private static final java.util.List<java.util.Set<String>> CAT_LABELS = java.util.Arrays.asList(
@@ -46,10 +46,12 @@ final class SoundRecognizer {
             set("Speech", "Child speech, kid speaking", "Conversation", "Narration, monologue", "Babbling", "Whispering", "Shout", "Yell", "Laughter", "Crying, sobbing", "Whimper", "Wail, moan", "Groan", "Grunt", "Singing", "Humming", "Hubbub, speech noise, speech babble"),
             set("Breathing", "Sigh"),
             set("Rustle", "Rustling leaves", "Shuffle", "Walk, footsteps", "Door", "Sliding door", "Knock", "Slam", "Tap", "Thump, thud", "Bang", "Creak", "Squeak", "Zipper (clothing)", "Scratch", "Rub", "Clatter", "Writing"),
+            set("Vehicle", "Motor vehicle (road)", "Car", "Vehicle horn, car horn, honking", "Car alarm", "Skidding", "Tire squeal", "Car passing by", "Race car, auto racing", "Truck", "Air horn, truck horn", "Reversing beeps", "Ice cream truck, ice cream van", "Bus", "Emergency vehicle", "Police car (siren)", "Ambulance (siren)", "Fire engine, fire truck (siren)", "Motorcycle", "Traffic noise, roadway noise", "Train", "Train whistle", "Train horn", "Railroad car, train wagon", "Train wheels squealing", "Aircraft", "Aircraft engine", "Jet engine", "Helicopter", "Fixed-wing aircraft, airplane", "Engine", "Light engine (high frequency)", "Medium engine (mid frequency)", "Heavy engine (low frequency)", "Engine knocking", "Engine starting", "Idling", "Accelerating, revving, vroom", "Siren", "Civil defense siren", "Foghorn", "Thunderstorm", "Thunder", "Rain", "Raindrop", "Rain on surface", "Wind"),
+            set("Mechanical fan", "Air conditioning", "Hum", "Mains hum", "White noise", "Pink noise", "Static", "Noise", "Environmental noise", "Mechanisms", "Buzz", "Hair dryer", "Vacuum cleaner", "Wind noise (microphone)"),
             null // other: any label that isn't Silence and scores >= 0.3
     );
-    private static final double[] CAT_WEIGHT = { 1.4, 1.5, 1.3, 1.1, 1, 1, 1 };
-    private static final int OTHER = 6;
+    private static final double[] CAT_WEIGHT = { 1.4, 1.5, 1.3, 1.1, 1, 1, 0.8, 0.8, 1 };
+    private static final int OTHER = 8;
 
     /** The classifier: one window of {@link #WIN} samples in [-1, 1] -> one score per label. */
     interface Model {

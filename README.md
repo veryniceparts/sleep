@@ -83,6 +83,14 @@ Tap a day in the grid to open that night full screen. The phone's Back button or
 
 You can open History while monitoring is still running. The graph keeps growing as the night is recorded.
 
+## Fan, humidifier and traffic noise
+
+If something runs all night (fan, humidifier, air conditioning), calibrate for it: **⋮ › Settings › Calibrate room noise**. Leave the fan on, keep the room otherwise quiet, and the app listens for 15 seconds. After that the meter, graph, threshold and clips measure only what's louder than that steady background, so the fan doesn't fill the night with clips. **Clear** removes the calibration.
+
+Recognised fan/hum sounds and outside noise (cars, traffic, sirens, rain, wind) are hidden from the Sounds list and don't count as loud sounds. Their chips are still shown (dashed) so you can tap one to see them. Both can be turned off in Settings.
+
+The **NR** button in the player reduces the steady background while you listen (using the calibration, or learning it from the recording). It's on by default.
+
 ## Settings
 
 | Setting | Default | Meaning |
@@ -91,6 +99,9 @@ You can open History while monitoring is still running. The graph keeps growing 
 | Pre-roll | 3 s | Audio kept from before the trigger |
 | Stop after quiet for | 4 s | A clip ends after this much quiet |
 | Max clip length | 60 s | Long sounds are split into clips of this length |
+| Max gap between snores | 600 s | Snores closer than this count as one snoring session |
+| Hide outside noise / fan sounds | on | Leave these out of the loud sounds |
+| Reduce background noise when listening | on | Noise reduction in the player (NR) |
 
 Levels are relative: 0 dB is digital silence and about 100 dB is the loudest the mic can capture. They aren't calibrated SPL readings.
 
