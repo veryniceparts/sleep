@@ -33,6 +33,9 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.zip.CRC32;
 
 /** JavaScript bridge (window.Capacitor.Plugins.SleepRecorder) to the background SleepService. */
 @CapacitorPlugin(
@@ -149,6 +152,7 @@ public class SleepRecorderPlugin extends Plugin {
     public void listSessions(PluginCall call) {
         JSArray list = new JSArray();
         File[] dirs = SleepService.rootDir(getContext()).listFiles();
+        HashSet<String> seen = new HashSet<>();
         if (dirs != null) {
             for (File d : dirs) {
                 if (!d.isDirectory()) continue;
@@ -156,10 +160,14 @@ public class SleepRecorderPlugin extends Plugin {
                     SleepService live = liveService(d.getName());
                     JSONObject s = live != null ? live.snapshot(d.getName(), true) : null;
                     boolean isLive = s != null;
-                    if (s == null) s = readSession(d);
+                    if (s != null) {
+                        s.put("spark", spark(s.optJSONArray("levels"), 60)); // small graph for the week grid
+                        s.remove("levels");
+                    } else {
+                        seen.add(d.getAbsolutePath());
+                        s = storedSummary(d);
+                    }
                     if (s == null) continue;
-                    s.put("spark", spark(s.optJSONArray("levels"), 60)); // small graph for the week grid
-                    s.remove("levels");
                     s.put("live", isLive);
                     s.put("stopping", isLive && live.isStopping(d.getName()));
                     s.put("bytes", dirSize(d));
@@ -167,9 +175,39 @@ public class SleepRecorderPlugin extends Plugin {
                 } catch (Exception ignored) { }
             }
         }
+        synchronized (summaries) { summaries.keySet().retainAll(seen); } // forget deleted nights
         JSObject r = new JSObject();
         r.put("sessions", list);
         call.resolve(r);
+    }
+
+    /**
+     * A stored night as listed for the week grid: its session.json without the levels, plus the spark.
+     * Parsing every night's 28 800 levels on each list is the slow part, so the result is kept per night and
+     * reused while its session.json has exactly the same content (same length and CRC32).
+     */
+    private static final HashMap<String, Summary> summaries = new HashMap<>();
+
+    private static final class Summary {
+        final int length; final long crc; final String json;
+        Summary(int length, long crc, String json) { this.length = length; this.crc = crc; this.json = json; }
+    }
+
+    static JSONObject storedSummary(File d) throws IOException, JSONException {
+        File f = new File(d, "session.json");
+        if (!f.exists()) return null;
+        byte[] bytes = readAll(f);
+        CRC32 crc = new CRC32();
+        crc.update(bytes, 0, bytes.length);
+        String key = d.getAbsolutePath();
+        Summary c;
+        synchronized (summaries) { c = summaries.get(key); }
+        if (c != null && c.length == bytes.length && c.crc == crc.getValue()) return new JSONObject(c.json);
+        JSONObject s = new JSONObject(new String(bytes, "UTF-8"));
+        s.put("spark", spark(s.optJSONArray("levels"), 60)); // small graph for the week grid
+        s.remove("levels");
+        synchronized (summaries) { summaries.put(key, new Summary(bytes.length, crc.getValue(), s.toString())); }
+        return s;
     }
 
     @PluginMethod
@@ -345,12 +383,16 @@ public class SleepRecorderPlugin extends Plugin {
     private static JSONObject readSession(File d) throws IOException, JSONException {
         File f = new File(d, "session.json");
         if (!f.exists()) return null;
+        return new JSONObject(new String(readAll(f), "UTF-8"));
+    }
+
+    private static byte[] readAll(File f) throws IOException {
         try (InputStream in = new FileInputStream(f)) {
             ByteArrayOutputStream out = new ByteArrayOutputStream();
             byte[] buf = new byte[65536];
             int n;
             while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
-            return new JSONObject(out.toString("UTF-8"));
+            return out.toByteArray();
         }
     }
 

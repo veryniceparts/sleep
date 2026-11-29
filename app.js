@@ -119,18 +119,67 @@ const DB = (() => {
     });
   }
   const reqP = (r) => new Promise((res, rej) => { r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); });
+  // A night's levels (one value per second, 0.1 dB steps) are stored compactly as dB x 10 in a Uint16Array
+  // (`lv10`): a plain array of 28 800 numbers is slow to write every 30 s and to read for every night.
+  // `levels` stays an (empty) array in the stored record for older app versions. Nights stored before keep
+  // their plain `levels` array and are read as they are; levels that aren't exact 0.1 dB steps are never packed.
+  function pack(lv) {
+    if (!Array.isArray(lv) || !lv.length) return null;
+    const out = new Uint16Array(lv.length);
+    for (let i = 0; i < lv.length; i++) {
+      const k = Math.round(lv[i] * 10);
+      if (!(k >= 0 && k <= 65535 && k / 10 === lv[i])) return null;
+      out[i] = k;
+    }
+    return out;
+  }
+  const toStored = (s) => {
+    const lv10 = pack(s.levels);
+    return lv10 ? { ...s, levels: [], lv10 } : s;
+  };
+  // read: `levels` is decoded the first time it is used (the week grid needs it for a few nights only)
+  function fromStored(s) {
+    if (!s || !(s.lv10 instanceof Uint16Array)) return s;
+    const lv10 = s.lv10;
+    delete s.lv10;
+    let lv = null;
+    Object.defineProperty(s, 'levels', {
+      configurable: true, enumerable: true,
+      get() { if (!lv) { lv = new Array(lv10.length); for (let i = 0; i < lv10.length; i++) lv[i] = lv10[i] / 10; } return lv; },
+      set(v) { lv = v; },
+    });
+    return s;
+  }
   return {
-    putSession: (s) => tx('sessions', 'readwrite', (st) => { st.put(s); }),
+    putSession: (s) => { const rec = toStored(s); return tx('sessions', 'readwrite', (st) => { st.put(rec); }); },
     putClip: (c) => tx('clips', 'readwrite', (st) => { st.put(c); }),
-    getSessions: () => tx('sessions', 'readonly', (st) => reqP(st.getAll())),
-    getSession: (id) => tx('sessions', 'readonly', (st) => reqP(st.get(id))),
+    getSessions: () => tx('sessions', 'readonly', (st) => reqP(st.getAll())).then((l) => l.map(fromStored)),
+    getSession: (id) => tx('sessions', 'readonly', (st) => reqP(st.get(id))).then(fromStored),
     // change a stored night in place (read + write in one transaction, so nothing written meanwhile is lost);
     // does nothing if the night no longer exists (deleted). Resolves to the updated night or null.
     updateSession: (id, change) => tx('sessions', 'readwrite', (st) => new Promise((res, rej) => {
       const r = st.get(id);
-      r.onsuccess = () => { const cur = r.result; if (!cur) { res(null); return; } change(cur); st.put(cur); res(cur); };
+      r.onsuccess = () => { const cur = r.result; if (!cur) { res(null); return; } change(cur); st.put(cur); res(fromStored(cur)); };
       r.onerror = () => rej(r.error);
     })),
+    // rewrites nights stored with a plain levels array in the compact form, one per transaction; resolves to
+    // how many were left to do (stops early when `stop()` says so)
+    async compact(ids, stop) {
+      let left = ids.length;
+      for (const id of ids) {
+        if (stop()) break;
+        await tx('sessions', 'readwrite', (st) => new Promise((res, rej) => {
+          const r = st.get(id);
+          r.onsuccess = () => { const cur = r.result; if (cur && !cur.lv10 && pack(cur.levels)) st.put(toStored(cur)); res(); };
+          r.onerror = () => rej(r.error);
+        }));
+        left--;
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      return left;
+    },
+    // a night read from storage that is still in the old form (plain levels array)
+    needsCompact(s) { const d = Object.getOwnPropertyDescriptor(s, 'levels'); return !!d && !d.get && Array.isArray(d.value) && d.value.length > 0; },
     getClips: (sessionId) => tx('clips', 'readonly', (st) => reqP(st.index('sessionId').getAll(sessionId))),
     deleteClip: (id) => tx('clips', 'readwrite', (st) => { st.delete(id); }),
     putSegment: (g) => tx('segments', 'readwrite', (st) => { st.put(g); }),
@@ -696,8 +745,10 @@ const pad = (n) => String(n).padStart(2, '0');
 const fmtDur = (ms) => { const s = Math.floor(ms / 1000); return `${Math.floor(s / 3600)}:${pad(Math.floor(s / 60) % 60)}:${pad(s % 60)}`; };
 // 12-hour locales write 9:05 PM (a forced '2-digit' hour gives 09:05 PM); 24-hour ones keep 09:05
 const HOUR = /h1[12]/.test(new Intl.DateTimeFormat([], { hour: 'numeric' }).resolvedOptions().hourCycle || '') ? 'numeric' : '2-digit';
-const fmtTime = (t) => new Date(t).toLocaleTimeString([], { hour: HOUR, minute: '2-digit', second: '2-digit' });
-const fmtDate = (t) => new Date(t).toLocaleString([], { weekday: 'short', month: 'short', day: 'numeric', hour: HOUR, minute: '2-digit' });
+// date/time formatters are made once: toLocaleTimeString() etc. build a new formatter on every call (slow in lists)
+const dateFmt = (opts) => { const f = new Intl.DateTimeFormat([], opts); return (t) => f.format(t); };
+const fmtTime = dateFmt({ hour: HOUR, minute: '2-digit', second: '2-digit' });
+const fmtDate = dateFmt({ weekday: 'short', month: 'short', day: 'numeric', hour: HOUR, minute: '2-digit' });
 const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`; // plural(1, 'loud sound') = '1 loud sound'
 const rate = (n, ms) => (ms >= 600000 ? (n / (ms / 3600000)).toFixed(1) : '–');
 const fileStamp = (t) => { const d = new Date(t); return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}_${pad(d.getHours())}-${pad(d.getMinutes())}-${pad(d.getSeconds())}`; };
@@ -1362,7 +1413,7 @@ const lsSet = (k, v) => { try { localStorage.setItem(k, String(v)); } catch {} }
 const fmtClock = (sec) => `${Math.floor(sec / 60)}:${pad(Math.floor(sec % 60))}`;
 const segBytes = (s) => (s.segments || []).reduce((n, g) => n + (g.size || 0), 0);
 
-async function mountNight(el, src) {
+async function mountNight(el, src, loading = null) {
   const live = src.live;
   let view = null;
   const meta = () => {
@@ -1376,7 +1427,7 @@ async function mountNight(el, src) {
       (view.segs.length ? ` · ${fmtMB(segBytes(s))}` : '');
   };
   let d;
-  try { d = await src.load(); } catch (e) { alert('Could not open this night: ' + e.message); return null; }
+  try { d = await (loading || src.load()); } catch (e) { alert('Could not open this night: ' + e.message); return null; }
   if (!el.isConnected) return null; // closed while loading
   view = new NightView(el, d.s, d.clips, d.segs, src);
   openViews.add(view);
@@ -1505,8 +1556,16 @@ let nightView = null;
 let nightsDirty = true;
 function markNightsDirty() { nightsDirty = true; }
 
+let compacting = false;
 async function loadNights() {
-  const sources = (await DB.getSessions()).map(idbSource);
+  const stored = await DB.getSessions();
+  // nights saved by older versions are rewritten in the compact form in the background (not while recording)
+  const old = stored.filter((s) => DB.needsCompact(s)).map((s) => s.id);
+  if (old.length && !compacting) {
+    compacting = true;
+    setTimeout(() => DB.compact(old, () => Monitor.running).catch((e) => console.warn('compact', e)).finally(() => { compacting = false; }), 5000);
+  }
+  const sources = stored.map(idbSource);
   if (USE_NATIVE) {
     try {
       const { sessions } = await SR.listSessions();
@@ -1526,7 +1585,10 @@ function weekStart(offset) {
   return d;
 }
 const addDays = (d, n) => { const x = new Date(d); x.setDate(x.getDate() + n); return x; };
-const hm = (t) => new Date(t).toLocaleTimeString([], { hour: HOUR, minute: '2-digit' });
+const hm = dateFmt({ hour: HOUR, minute: '2-digit' });
+const fmtMonthDay = dateFmt({ month: 'short', day: 'numeric' }), fmtTileDay = dateFmt({ weekday: 'short', day: 'numeric' });
+const fmtClockShort = dateFmt({ hour: 'numeric', minute: '2-digit' }); // "9:05 PM", not "09:05 PM"
+const fmtAxisSec = dateFmt({ hour: '2-digit', minute: '2-digit', second: '2-digit' }), fmtAxis = dateFmt({ hour: '2-digit', minute: '2-digit' });
 const durShort = (ms) => { const m = Math.round(ms / 60000); return m >= 60 ? `${Math.floor(m / 60)}h${pad(m % 60)}` : `${m}m`; };
 const nightEnd = (src) => (src.live ? Date.now() : src.s.end);
 // snoring recognised in a night, in ms (null = not analysed yet)
@@ -1573,7 +1635,7 @@ async function renderWeek(reload = true) {
     if (seq !== reloadSeq) return; // a newer reload is on its way and will draw
   }
   const ws = weekStart(weekOffset), we = addDays(ws, 7);
-  const fmtD = (d) => d.toLocaleDateString([], { month: 'short', day: 'numeric' });
+  const fmtD = fmtMonthDay;
   $('weekLabel').textContent = weekOffset === 0 ? `This week · ${fmtD(ws)} – ${fmtD(addDays(ws, 6))}`
     : weekOffset === -1 ? `Last week · ${fmtD(ws)} – ${fmtD(addDays(ws, 6))}` : `${fmtD(ws)} – ${fmtD(addDays(ws, 6))}`;
   $('weekNext').disabled = weekOffset >= 0;
@@ -1590,7 +1652,7 @@ async function renderWeek(reload = true) {
     const main = list.reduce((best, n) => (!best || nightEnd(n) - n.s.start > nightEnd(best) - best.s.start ? n : best), null);
     const el = document.createElement(main ? 'button' : 'div');
     el.className = 'tile' + (main ? ' has' : ' empty') + (day === today ? ' today' : '');
-    const label = new Date(day).toLocaleDateString([], { weekday: 'short', day: 'numeric' });
+    const label = fmtTileDay(day);
     let html = `<div class="t-day"><span>${label}</span>` +
       (list.some((n) => n.live) ? '<span class="badge">REC</span>' : list.length > 1 ? `<span class="more">+${list.length - 1}</span>` : '') + '</div>';
     if (main) {
@@ -1726,9 +1788,12 @@ function openNight(list, idx) {
     const menu = el.querySelector('.s-actions');
     wireMenu(menu);
     $('nightMenu').onclick = (e) => { e.stopPropagation(); toggleMenu(menu); };
+    // the night is read while the screen slides in
+    const loading = src.load();
+    loading.catch(() => {}); // (reported by mountNight)
     await opened;
     if (seq !== showSeq) return;
-    const view = await mountNight(el, src);
+    const view = await mountNight(el, src, loading);
     if (seq === showSeq) nightView = view;
     else if (view) { view.destroy(); openViews.delete(view); } // another night was picked meanwhile
     el.classList.remove('loading');
@@ -1837,29 +1902,100 @@ function mergeRuns(wins) {
     .map((r) => ({ s: Math.round(r.s), e: Math.round(r.e), c: r.c, p: Math.round(r.p * 100) / 100, l: r.l }));
 }
 
+// The classifier runs in a Web Worker, so recognising a night doesn't block the screen (nor, while recording, the
+// audio callback). Same runtime, model and options as on the main thread, so the results are the same. This
+// function is the worker's code (started from a blob, so it needs no file of its own).
+function recogWorkerMain() {
+  let clf = null;
+  const msg = (e) => String((e && e.message) || e);
+  self.onmessage = async (e) => {
+    const m = e.data;
+    if (m.type === 'init') {
+      try {
+        let base = m.root + 'vendor', model = m.root + 'vendor/yamnet.tflite', mod;
+        try {
+          if (!m.native) throw new Error('web');
+          mod = await import(m.root + 'vendor/audio_bundle.mjs');
+        } catch {
+          base = m.cdn + 'wasm'; model = m.model;
+          mod = await import(m.cdn + 'audio_bundle.mjs');
+        }
+        const files = await mod.FilesetResolver.forAudioTasks(base);
+        clf = await mod.AudioClassifier.createFromOptions(files, { baseOptions: { modelAssetPath: model }, ...m.options });
+        self.postMessage({ type: 'ready' });
+      } catch (err) { self.postMessage({ type: 'error', message: msg(err) }); }
+      return;
+    }
+    try { self.postMessage({ id: m.id, res: clf.classify(m.data, m.rate) }); } catch (err) { self.postMessage({ id: m.id, error: msg(err) }); }
+  };
+}
+
+const CLF_OPTIONS = { maxResults: 8, scoreThreshold: 0.05 };
 const Analyzer = {
   clf: null, loading: null,
   load() {
     if (this.clf) return Promise.resolve(this.clf);
     if (!this.loading) {
-      this.loading = (async () => {
-        // the Android app has the runtime and model built in; the web version loads them from the internet
-        let base = 'vendor', model = 'vendor/yamnet.tflite', mod;
-        try {
-          if (!NATIVE) throw new Error('web');
-          mod = await import('./vendor/audio_bundle.mjs');
-        } catch {
-          base = MP_CDN + 'wasm'; model = YAMNET_URL;
-          mod = await import(MP_CDN + 'audio_bundle.mjs');
-        }
-        const files = await mod.FilesetResolver.forAudioTasks(base);
-        this.clf = await mod.AudioClassifier.createFromOptions(files, {
-          baseOptions: { modelAssetPath: model }, maxResults: 8, scoreThreshold: 0.05,
-        });
-        return this.clf;
-      })().catch((e) => { this.loading = null; throw e; });
+      this.loading = this.loadWorker().catch((e) => {
+        console.warn('recognition worker unavailable, using the main thread', e);
+        return this.loadHere();
+      }).then((clf) => (this.clf = clf)).catch((e) => { this.loading = null; throw e; });
     }
     return this.loading;
+  },
+
+  // { classify(data, rate) -> Promise of the results } backed by the worker
+  loadWorker() {
+    return new Promise((resolve, reject) => {
+      if (typeof Worker === 'undefined') throw new Error('no Worker');
+      const url = URL.createObjectURL(new Blob([`(${recogWorkerMain})()`], { type: 'text/javascript' }));
+      const w = new Worker(url);
+      URL.revokeObjectURL(url);
+      const pending = new Map();
+      let seq = 0, ready = false;
+      const clf = {
+        classify(data, rate) {
+          return new Promise((res, rej) => {
+            const id = ++seq, copy = data.slice(); // just this part (a view would send the whole file)
+            pending.set(id, { res, rej });
+            w.postMessage({ id, data: copy, rate }, [copy.buffer]);
+          });
+        },
+      };
+      // the worker failed or is gone (e.g. out of memory): fail what is waiting; the next job starts a new one
+      const fail = (err) => {
+        pending.forEach((p) => p.rej(err)); pending.clear();
+        if (Analyzer.clf === clf) { Analyzer.clf = null; Analyzer.loading = null; }
+        w.terminate();
+        if (!ready) reject(err);
+      };
+      w.onmessage = (e) => {
+        const m = e.data;
+        if (m.type === 'ready') { ready = true; resolve(clf); return; }
+        if (m.type === 'error') { fail(new Error(m.message)); return; }
+        const p = pending.get(m.id);
+        if (!p) return;
+        pending.delete(m.id);
+        if (m.error) { p.rej(new Error(m.error)); fail(new Error(m.error)); } else p.res(m.res); // (a failed runtime is not reused)
+      };
+      w.onerror = (e) => { e.preventDefault(); fail(new Error(e.message || 'recognition worker failed')); };
+      w.postMessage({ type: 'init', native: NATIVE, root: new URL('./', location.href).href, cdn: MP_CDN, model: YAMNET_URL, options: CLF_OPTIONS });
+    });
+  },
+
+  // the classifier on the main thread (where a worker can't run it)
+  async loadHere() {
+    // the Android app has the runtime and model built in; the web version loads them from the internet
+    let base = 'vendor', model = 'vendor/yamnet.tflite', mod;
+    try {
+      if (!NATIVE) throw new Error('web');
+      mod = await import('./vendor/audio_bundle.mjs');
+    } catch {
+      base = MP_CDN + 'wasm'; model = YAMNET_URL;
+      mod = await import(MP_CDN + 'audio_bundle.mjs');
+    }
+    const files = await mod.FilesetResolver.forAudioTasks(base);
+    return mod.AudioClassifier.createFromOptions(files, { baseOptions: { modelAssetPath: model }, ...CLF_OPTIONS });
   },
 
   // items: whole-night files (or clips) with { start, duration, blob | src }
@@ -1910,7 +2046,7 @@ const Analyzer = {
           if (cancelled()) return null;
           const part = data.subarray(off, Math.min(end, off + chunk));
           if (part.length < win / 2) { done += (part.length / rate) * 1000; break; }
-          const res = clf.classify(part, rate);
+          const res = await clf.classify(part, rate);
           // every result is one YAMNet window of W ms (also in a short last chunk, which has fewer of them)
           res.forEach((r, i) => {
             const pick = pickCategory(r.classifications[0] ? r.classifications[0].categories : []);
@@ -2572,7 +2708,7 @@ class NightView {
       const sv = String(t === null ? 0 : Math.round(Math.min(1, Math.max(0, (t - t0) / (end - t0))) * 1000));
       if (u.seek.value !== sv) u.seek.value = sv;
     }
-    const clock = (x) => new Date(x).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }); // "9:05 PM", not "09:05 PM"
+    const clock = fmtClockShort;
     const tt = `${clock(t === null ? t0 : t)} / ${clock(end)}`;
     if (u.time.textContent !== tt) { u.time.textContent = tt; u.seek.title = `${clock(t0)} – ${clock(end)}`; }
     let title;
@@ -2782,12 +2918,17 @@ class NightView {
   renderLayer(w, h) {
     const dpr = window.devicePixelRatio || 1;
     if (!this.layer) this.layer = document.createElement('canvas');
-    this.layer.width = Math.round(w * dpr); this.layer.height = Math.round(h * dpr);
-    const g = this.layer.getContext('2d');
+    const L = this.layer, g = L.getContext('2d');
+    // a new size reallocates the layer; otherwise it is just cleared (this runs on every pan / zoom frame)
+    if (L.width !== Math.round(w * dpr) || L.height !== Math.round(h * dpr)) { L.width = Math.round(w * dpr); L.height = Math.round(h * dpr); }
+    else { g.setTransform(1, 0, 0, 1, 0, 0); g.clearRect(0, 0, L.width, L.height); }
     g.setTransform(dpr, 0, 0, dpr, 0, 0);
     const s = this.s, ch = h - 18; // bottom strip for time labels
     const y = (db) => yOf(db, ch);
     const span = this.v1 - this.v0;
+    // same as this.tAt() / this.xOf(), without reading the canvas width (a layout query) for every column
+    const v0 = this.v0;
+    const tAt = (x) => v0 + (x / w) * span, xOf = (t) => ((t - v0) / span) * w;
 
     // dB grid
     g.font = '10px system-ui'; g.fillStyle = css('--muted');
@@ -2798,8 +2939,8 @@ class NightView {
     const lv = s.levels, n = lv.length;
     g.fillStyle = css('--accent');
     for (let px = 0; px < w; px++) {
-      const a = Math.floor((this.tAt(px) - s.start) / 1000);
-      const b = Math.max(a + 1, Math.ceil((this.tAt(px + 1) - s.start) / 1000));
+      const a = Math.floor((tAt(px) - s.start) / 1000);
+      const b = Math.max(a + 1, Math.ceil((tAt(px + 1) - s.start) / 1000));
       let m = -1;
       for (let i = Math.max(0, a); i < b && i < n; i++) if (lv[i] > m) m = lv[i];
       if (m <= 0) continue;
@@ -2809,7 +2950,7 @@ class NightView {
 
     // recognised sounds: colored band along the top; the selected category is also highlighted over the graph
     this.runs().forEach((r) => {
-      const x0 = this.xOf(r.s), x1 = this.xOf(r.e);
+      const x0 = xOf(r.s), x1 = xOf(r.e);
       if (x1 < 0 || x0 > w) return;
       const cw = Math.max(2, x1 - x0);
       if (this.cat && r.c !== this.cat) { g.globalAlpha = 0.25; }
@@ -2825,7 +2966,7 @@ class NightView {
 
     // loud sounds above the threshold: markers along the bottom, colored by what they are
     this.soundList().forEach((x) => {
-      const x0 = this.xOf(x.s), x1 = this.xOf(x.e);
+      const x0 = xOf(x.s), x1 = xOf(x.e);
       if (x1 < 0 || x0 > w) return;
       const cw = Math.max(3, x1 - x0);
       g.fillStyle = x.c ? CATS[x.c].color : '#e6ebf5';
@@ -2837,7 +2978,7 @@ class NightView {
     if (this.cat !== 'sessions') {
       g.fillStyle = CATS.snore.color; g.globalAlpha = 0.7;
       this.sessions.forEach((x) => {
-        const x0 = this.xOf(x.s), x1 = this.xOf(x.e);
+        const x0 = xOf(x.s), x1 = xOf(x.e);
         if (x1 < 0 || x0 > w) return;
         g.fillRect(x0, ch - 11, Math.max(3, x1 - x0), 3);
       });
@@ -2848,7 +2989,7 @@ class NightView {
     if (!this.segs.length) {
       g.fillStyle = css('--clip');
       this.clips.forEach((c) => {
-        const x0 = this.xOf(c.start), x1 = this.xOf(this.endOf(c));
+        const x0 = xOf(c.start), x1 = xOf(this.endOf(c));
         if (x1 < 0 || x0 > w) return;
         g.fillRect(x0, ch - 13, Math.max(3, x1 - x0), 3);
       });
@@ -2861,9 +3002,9 @@ class NightView {
     g.fillStyle = css('--muted'); g.font = '10px system-ui';
     const tz = new Date(this.v0).getTimezoneOffset() * 60000;
     for (let tt = Math.ceil((this.v0 - tz) / stepMs) * stepMs + tz; tt <= this.v1; tt += stepMs) {
-      const x = this.xOf(tt);
+      const x = xOf(tt);
       g.fillRect(x, ch, 1, 4);
-      const label = new Date(tt).toLocaleTimeString([], showSec ? { hour: '2-digit', minute: '2-digit', second: '2-digit' } : { hour: '2-digit', minute: '2-digit' });
+      const label = (showSec ? fmtAxisSec : fmtAxis)(tt);
       const tw = g.measureText(label).width;
       g.fillText(label, Math.max(0, Math.min(w - tw, x - tw / 2)), h - 3);
     }
